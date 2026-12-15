@@ -37,3 +37,37 @@ All included tests use synthetic inputs. The CPU-only allocation tests cover onl
 ## Source and attribution
 
 The renderer changes are based on the public Vodka v0.7.5 source and retain the repository's GPL license and existing in-file notices. The indirect-light implementation retains its original Victory GTX 1660 and Belobug attribution in ambient.rs. See the public GPL-licensed GTX 1660 fork at https://github.com/firmware33/larp-gtx1660 for the related lighting work and upstream credits. Those credits do not imply endorsement or authorship of this performance experiment.
+
+## Optional Windows profile helper
+
+Use PowerShell 7 on Windows. The helper's default mode is Check; it does not
+run the file it validates. For Prepare, supply a fresh absolute profile path
+outside the checkout, with an existing parent. Optionally supply a local
+settings template and its title key. Only a new settings file is seeded;
+saves, old profiles and graphics options are not touched. On later checks and
+launches the user's profile settings are never copied back over their edits.
+
+    pwsh -File tools/perflab/Invoke-PerfProfile.ps1 -Mode Prepare -ProfileRoot PROFILE
+    pwsh -File tools/perflab/Invoke-PerfProfile.ps1 -Mode Check -ProfileRoot PROFILE -RunnerPath RUNNER -RunnerSha256 TRUSTED_SHA256
+
+For a separately authorized run, explicitly select Launch and pass the
+normal runner arguments using the RunnerArguments array in PowerShell. The
+helper never downloads a runner, guesses its arguments, or joins a server.
+TraceTitleIntervals enables text logging of frame measurements for that
+child only. IsolateNativeState optionally points the child's LOCALAPPDATA at
+the fresh profile; this is not a system setting and is not a sandbox.
+
+Mods are disabled by default for a clean capture. For an intentionally
+modded profile, supply a trusted existing local ModsDirectory and a local
+ModsManifest JSON object mapping each top-level DLL or ASI basename to a
+verified SHA-256. The helper verifies the exact list and passes only that
+directory to the runner; it does not install, copy, or modify any module.
+A checksum proves file identity, not behavior or license. Use only mods you
+trust and authorization you have for that mode; a check cannot establish
+runtime compatibility or prevent network activity initiated by a chosen app.
+Keep per-mod settings, update controls and provenance notes local to that
+specific installation.
+
+Run the inert synthetic smoke test with:
+
+    pwsh -NoProfile -File tools/perflab/Test-ProfileTooling.ps1
