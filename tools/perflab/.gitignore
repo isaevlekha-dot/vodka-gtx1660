@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.log
+*.csv
+*.jsonl
+*.etl
+*.dmp
+/captures/
+/measurements/

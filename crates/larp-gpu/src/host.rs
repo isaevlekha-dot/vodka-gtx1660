@@ -24,6 +24,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod frame_intervals;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -15609,6 +15610,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    interval_trace: Option<frame_intervals::FrameIntervalTrace>,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
     /// The caption the window had, once read.
@@ -15628,6 +15630,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            interval_trace: frame_intervals::FrameIntervalTrace::from_env(now),
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
             caption: None,
@@ -15643,6 +15646,18 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        // Emit chronological title-present intervals before the ordinary summary sorts them.
+        if let (Some(trace), Some(end)) = (&mut self.interval_trace, self.presented)
+            && let Some(batch) = trace.batch(end, &times)
+        {
+            tracing::info!(
+                target: "larp_gpu::frame_intervals",
+                end_seq = batch.end_seq,
+                end_unix_us = batch.end_unix_us,
+                values_us = %batch.values_us,
+                "title frame intervals v1"
+            );
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();

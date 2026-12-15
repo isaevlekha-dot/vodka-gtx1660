@@ -34,6 +34,8 @@
 //! whether the title hands an exposure texture; its pipelines are built
 //! (blocking) when the title makes its context, at its start or reset.
 
+mod history;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -338,9 +340,7 @@ struct State {
     initialised: Option<u32>,
     velocity_scale: [f32; 2],
     exposure_multiplier: f32,
-    /// A dispatch since the context was initialised: the first resets the
-    /// history.
-    evaluated: bool,
+    history: history::History,
 }
 
 // SAFETY: the runtime's context is used under `state`'s lock alone.
@@ -367,6 +367,16 @@ pub(crate) struct Context {
     max_render: [u32; 2],
     output: [u32; 2],
     quality: i32,
+}
+
+impl Context {
+    /// A title dispatch that could not be recorded leaves a temporal gap.
+    pub(crate) fn missed(&self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.state.lock().unwrap_or_else(|e| e.into_inner()).history.finished(false);
+        }
+        SKIPPED.fetch_add(1, Relaxed);
+    }
 }
 
 /// The init flags for the title's create flags, with or without the
@@ -488,14 +498,14 @@ pub(crate) fn dispatch(
     list: &crate::host::HostList,
     state: &mut crate::draw::State,
     d: &Dispatch,
-) -> Result<(), ()> {
+) -> Result<bool, ()> {
     let _zone = larp_tracy::zone!("upscaler: XeSS execute");
     let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
-        SKIPPED.fetch_add(1, Relaxed);
+        ctx.missed();
         return Err(());
     };
     if d.upscale != ctx.output || d.render[0] > ctx.max_render[0] || d.render[1] > ctx.max_render[1] {
-        SKIPPED.fetch_add(1, Relaxed);
+        ctx.missed();
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
@@ -517,7 +527,7 @@ pub(crate) fn dispatch(
         crate::dlss::output_resource(list, d.output),
     );
     let (Some(color), Some(depth), Some(vectors), Some(output)) = found else {
-        SKIPPED.fetch_add(1, Relaxed);
+        ctx.missed();
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
@@ -560,6 +570,7 @@ pub(crate) fn dispatch(
             let result = unsafe { (api.init)(runtime.handle, &params) };
             memory("right after the XeSS context is initialised");
             if result < SUCCESS {
+                s.history.finished(false);
                 once_failed("initialising", result);
                 return Err(());
             }
@@ -595,6 +606,7 @@ pub(crate) fn dispatch(
         match exposure {
             Some(e) => e.as_raw(),
             None => {
+                s.history.finished(false);
                 SKIPPED.fetch_add(1, Relaxed);
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Relaxed) {
@@ -609,6 +621,7 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
+    let reset = s.history.reset_for(d.reset);
     let params = ExecuteParams {
         color: color.as_raw(),
         velocity: vectors.as_raw(),
@@ -618,7 +631,7 @@ pub(crate) fn dispatch(
         output: output.as_raw(),
         jitter,
         exposure: 1.0,
-        reset_history: u32::from(d.reset || !s.evaluated),
+        reset_history: u32::from(reset),
         input: d.render,
         color_base: [0, 0],
         velocity_base: [0, 0],
@@ -633,6 +646,9 @@ pub(crate) fn dispatch(
     // SAFETY: an initialised context, an open host list and live host
     // resources in the states the runtime asks.
     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
+    // Publish the result while still holding the SDK context lock. A later
+    // record/gap must never be overwritten by this already-completed execute.
+    s.history.finished(result >= SUCCESS);
     drop(s);
     // The runtime set its own heaps, root signature and pipeline.
     state.after_foreign(list);
@@ -642,9 +658,8 @@ pub(crate) fn dispatch(
         once_failed("executing", result);
         return Err(());
     }
-    runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
     EVALUATED.fetch_add(1, Relaxed);
-    Ok(())
+    Ok(reset)
 }
 
 /// The XeSS part of the upscaler's report line (diagnostics builds).

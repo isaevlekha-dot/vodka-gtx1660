@@ -1571,7 +1571,11 @@ fn copy_scope(
 }
 
 pub(crate) fn wait_for_copy(list: &HostList, phase: Wait, src: &ID3D12Resource, dst: Option<&ID3D12Resource>) {
-    if scoped_barriers()
+    // Isolate buffer copies from changes to texture layout and submission boundaries.
+    static COPY_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let scoped_copy = scoped_barriers()
+        || *COPY_ONLY.get_or_init(|| std::env::var_os("VODKA_BUFFER_COPY_BARRIERS").is_some_and(|v| v == "1"));
+    if scoped_copy
         && let Some((barriers, count)) = copy_scope(phase, src.as_raw(), dst.map(Interface::as_raw))
     {
         #[cfg(feature = "diagnostics")]

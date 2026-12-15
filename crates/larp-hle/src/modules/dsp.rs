@@ -24,9 +24,11 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod blocks;
+
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -82,9 +84,19 @@ pub struct Stream {
     conv: Mutex<Option<conv::Convolver>>,
 }
 
-const MAX_IN_FLIGHT: u32 = 2;
-static LATE: AtomicU64 = AtomicU64::new(0);
-static FULL: AtomicU64 = AtomicU64::new(0);
+const MAX_IN_FLIGHT: u32 = blocks::SLOTS as u32;
+static PRESSURE: blocks::Pressure = blocks::Pressure::new();
+
+/// Called by the normal periodic host reporter, never from reserve().
+/// Backpressure is not an observed endpoint underrun.
+pub(super) fn report_pressure() {
+    let (overlap, waits, max_wait_us) = PRESSURE.take();
+    if waits != 0 {
+        tracing::warn!(overlap, waits, max_wait_us, "audio DSP: mixer waited for a free convolution slot");
+    } else if overlap != 0 {
+        tracing::debug!(overlap, "audio DSP: submitted a convolution while a previous block was in flight");
+    }
+}
 
 /// The mixer must let the worker run when both slots are occupied. Share
 /// the buffer pool's lock so checking capacity and parking cannot miss a
@@ -99,13 +111,14 @@ struct Blocks {
 struct BlockState {
     in_flight: u32,
     waiters: u32,
-    spare: Option<Vec<f32>>,
+    spare: blocks::Inputs,
 }
 
 impl Blocks {
-    fn reserve(&self, copy: bool, ticket: u32) -> Option<Vec<f32>> {
+    fn reserve(&self, copy: bool) -> Option<Vec<f32>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let full = state.in_flight >= MAX_IN_FLIGHT;
+        let started = full.then(std::time::Instant::now);
         if full {
             state.waiters += 1;
             state = self
@@ -114,21 +127,12 @@ impl Blocks {
                 .unwrap_or_else(|e| e.into_inner());
             state.waiters -= 1;
         }
+        let waited_us = started.map(|at| at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
         let late = state.in_flight != 0;
         state.in_flight += 1;
-        let input = copy.then(|| state.spare.take().unwrap_or_default());
+        let input = copy.then(|| state.spare.take());
         drop(state);
-        if full && FULL.fetch_add(1, Ordering::Relaxed) == 0 {
-            tracing::warn!(
-                "audio DSP: a block waited for room, {MAX_IN_FLIGHT} of its stream's blocks still in flight (said once)"
-            );
-        }
-        if late && LATE.fetch_add(1, Ordering::Relaxed) < 5 {
-            tracing::debug!(
-                ticket,
-                "audio DSP: block reserved while previous block still running"
-            );
-        }
+        PRESSURE.record(late, waited_us);
         input
     }
 
@@ -136,9 +140,7 @@ impl Blocks {
     /// free the condition variable before this worker has finished using it.
     fn complete(&self, input: Option<Vec<f32>>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.spare.is_none() {
-            state.spare = input;
-        }
+        state.spare.give_back(input);
         state.in_flight -= 1;
         if state.waiters != 0 {
             self.completed.notify_all();
@@ -627,7 +629,15 @@ pub extern "system" fn XDspActivate(
         })),
         id: IDS.fetch_add(1, Ordering::Relaxed),
         asynchronous: async_mode,
-        blocks: Blocks::default(),
+        // Copy the title input before returning it, just as before. Reserve
+        // both 4-KiB buffers here, not during a burst on the mixer thread.
+        blocks: Blocks {
+            state: Mutex::new(BlockState {
+                spare: if async_mode { blocks::Inputs::new(conv::BLOCK) } else { Default::default() },
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
         conv: Mutex::new(conv),
     });
     // SAFETY: checked non-null.
@@ -671,7 +681,7 @@ pub extern "system" fn XDspSubmitCommand(
     let next = unsafe { std::ptr::read_volatile(&raw const (*status).submitted) }.wrapping_add(1);
     let input = if s.asynchronous {
         let copy = !command.output.is_null() && !command.input.is_null();
-        s.blocks.reserve(copy, next).map(|mut block| {
+        s.blocks.reserve(copy).map(|mut block| {
             // SAFETY: mono 1024-frame convolution input block.
             let raw = unsafe { std::slice::from_raw_parts(command.input, conv::BLOCK) };
             block.clear();
@@ -779,12 +789,12 @@ fn full_stream_parks_until_one_completion_and_drains_after_the_last() {
         }
     };
 
-    let mut first = blocks.reserve(true, 1).unwrap();
+    let mut first = blocks.reserve(true).unwrap();
     first.push(0.25);
-    assert!(blocks.reserve(false, 2).is_none());
+    assert!(blocks.reserve(false).is_none());
     let (sent, received) = mpsc::channel();
     let producer = Arc::clone(&blocks);
-    let submit = std::thread::spawn(move || sent.send(producer.reserve(true, 3)).unwrap());
+    let submit = std::thread::spawn(move || sent.send(producer.reserve(true)).unwrap());
     wait_for_park(2);
     blocks.complete(Some(first));
     let third = received.recv_timeout(TIMEOUT).unwrap().unwrap();

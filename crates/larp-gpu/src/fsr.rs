@@ -23,6 +23,9 @@
 //! backend source: whether the runtime records barriers of its own on what
 //! it is handed.
 
+mod native_copy;
+mod dispatch_plan;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -349,6 +352,27 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        if crate::dlss::want_native_copy() && crate::dlssfg::generated_each() == 0
+            && title.render == [1920, 1080] && title.upscale == title.render
+        {
+            if native_copy::record(list, &title) {
+                if let Some(runtime) = &ctx.runtime {
+                    // A later fallback FSR dispatch must not reuse its old history.
+                    runtime.missed();
+                }
+                crate::dlssfg::missed_upscale(Some(title_list));
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::info!("verified native copy: render=1920x1080 output=1920x1080 FSR dispatch bypassed");
+                }
+                code = ffx::OK;
+                return;
+            }
+            static REFUSED_COPY: AtomicBool = AtomicBool::new(false);
+            if !REFUSED_COPY.swap(true, Relaxed) {
+                tracing::warn!("native copy refused: unexpected texture pair; falling back to the same-size FSR path");
+            }
+        }
         // A refused context can still receive dispatches. Resolve the list
         // first so its miss is attached to the correct deferred recording.
         // Match frame generation's device-loss guard. Keep the miss on this
@@ -366,28 +390,28 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, ffx::legacy_state(title.resources[i].state), ffx::legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        let moved = dispatch_plan::make(
+            title.resources.map(|r| r.state),
+            |i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some(),
+            needs,
+            ffx::legacy_state,
+        );
+        for (i, transition) in moved.iter().copied().enumerate() {
+            if let Some((from, to)) = transition {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+            }
         }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        let host: [_; dispatch_plan::SLOTS] = core::array::from_fn(|i| match i {
+            OUTPUT => crate::dlss::output_resource(list, named[i]),
+            _ => crate::dlss::input_resource(list, named[i]),
+        });
         let mut result = None;
-        if missing.is_empty() {
+        if REQUIRED.into_iter().chain([OUTPUT]).all(|i| host[i].is_some()) {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                let stated = if moved[i].is_some() { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
@@ -407,6 +431,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
+                let missing: Vec<_> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
                 tracing::warn!(
                     missing = ?missing,
                     "FSR: a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
@@ -414,8 +439,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        for (i, transition) in moved.iter().copied().enumerate() {
+            if let Some((from, to)) = transition {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            }
         }
         let Some((result, reset)) = result else {
             crate::dlssfg::missed_upscale(Some(title_list));
@@ -432,6 +459,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
+        if title.render == [1920, 1080] && title.upscale == title.render {
+            static TOLD_NATIVE_FSR: AtomicBool = AtomicBool::new(false);
+            if !TOLD_NATIVE_FSR.swap(true, Relaxed) {
+                tracing::info!("FSR control: render=1920x1080 output=1920x1080 full dispatch executed");
+            }
+        }
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
         crate::dlssfg::dispatched(

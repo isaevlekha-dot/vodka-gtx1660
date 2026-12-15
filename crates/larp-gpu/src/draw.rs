@@ -1296,8 +1296,7 @@ impl PromotedTableSlot {
 
 const PROMOTED_STAGE_SETS: usize = 32;
 const PROMOTED_STAGE_WAYS: usize = 2;
-const PROMOTED_STAGE_MAX_TABLES: usize = 4;
-const PROMOTED_STAGE_MAX_ARGS: usize = 24;
+use crate::pipeline::bind_shape::{MAX_ARGS as PROMOTED_STAGE_MAX_ARGS, MAX_TABLES as PROMOTED_STAGE_MAX_TABLES};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PromotedStageEpoch {
@@ -1423,52 +1422,19 @@ fn snapshot_table_slot(roots: &[Root], table_slots: &[SlotTable], slot: u8) -> O
     }
 }
 
+/// Snapshot versions/addresses at the time of binding, using the stage's
+/// immutable, deduplicated slot order. Failure never creates a cache entry.
 fn collect_promoted_table_slots(
-    stage: &crate::pipeline::host::Stage,
+    slots: &[u8],
     roots: &[Root],
     table_slots: &[SlotTable],
 ) -> Option<([PromotedTableSnapshot; PROMOTED_STAGE_MAX_TABLES], u8)> {
+    debug_assert!(slots.len() <= PROMOTED_STAGE_MAX_TABLES);
     let mut out = [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES];
-    let mut count = 0usize;
-    let mut add = |slot: u8| -> bool {
-        for snap in &out[..count] {
-            if snap.slot == slot {
-                return true;
-            }
-        }
-        if count >= PROMOTED_STAGE_MAX_TABLES {
-            return false;
-        }
-        let Some(snap) = snapshot_table_slot(roots, table_slots, slot) else {
-            return false;
-        };
-        out[count] = snap;
-        count += 1;
-        true
-    };
-    for &(_, table_slot, _, _, _) in &stage.promoted_srvs {
-        if !add(table_slot) {
-            return None;
-        }
+    for (dst, &slot) in out.iter_mut().zip(slots) {
+        *dst = snapshot_table_slot(roots, table_slots, slot)?;
     }
-    for &(_, table_slot, _, _, _) in &stage.promoted_table_srvs {
-        if !add(table_slot) {
-            return None;
-        }
-    }
-    if let Some(bundle) = &stage.promoted_bundle {
-        for &(_, _, table_slot, _, _) in &bundle.entries {
-            if !add(table_slot) {
-                return None;
-            }
-        }
-    }
-    for &(table_slot, _, _) in &stage.promoted_cbvs {
-        if !add(table_slot) {
-            return None;
-        }
-    }
-    Some((out, count as u8))
+    Some((out, slots.len() as u8))
 }
 
 fn persistent_tables_unchanged(tables: &[PromotedTableSnapshot]) -> bool {
@@ -5351,20 +5317,9 @@ impl State {
             // The title may release the pipeline before it submits the list.
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
-        // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
-        // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
-            (false, false, false, false);
-        for s in &p.stages {
-            any_lists |= s.plan.lists;
-            any_promoted_srvs |= !s.promoted_srvs.is_empty();
-            any_promoted_views |= !s.promoted_table_srvs.is_empty()
-                || s.promoted_bundle.is_some()
-                || !s.promoted_table_uavs.is_empty()
-                || s.promoted_uav_bundle.is_some();
-            any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
-        }
-        let list_ctx = if any_lists || any_promoted_views {
+        // Only heap/epoch values are dynamic; the need for them is immutable per PSO.
+        let needs = p.bind_needs;
+        let list_ctx = if needs.heap() {
             match self.heaps[0] {
                 0 => None,
                 h => {
@@ -5387,17 +5342,17 @@ impl State {
         } else {
             None
         };
-        let hoisted_epochs = if any_lists || any_promoted_srvs || any_promoted_views || any_promoted_cbvs {
+        let hoisted_epochs = if needs.epochs() {
             let refresh_key = list.refresh_key();
             let indirect_epoch = list.indirect_epoch();
             let stage_seq = crate::descriptor::stage::seq();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
             self.seen.objects_now();
-            if any_promoted_srvs {
+            if needs.srv_cache() {
                 self.prepare_srv_cache(refresh_key, indirect_epoch, stage_seq);
             }
-            if any_promoted_cbvs || any_promoted_srvs {
+            if needs.cbv_cache() {
                 self.prepare_cbv_cache(refresh_key, indirect_epoch, stage_seq);
             }
             Some((refresh_key, indirect_epoch, stage_seq))
@@ -5482,20 +5437,8 @@ impl State {
             } else {
                 None
             };
-            let has_promoted_views = !stage.promoted_table_srvs.is_empty()
-                || stage.promoted_bundle.is_some()
-                || !stage.promoted_table_uavs.is_empty()
-                || stage.promoted_uav_bundle.is_some();
-            let promoted_read_only = stage.promoted_table_uavs.is_empty() && stage.promoted_uav_bundle.is_none();
-            let promoted_total_args = stage.promoted_srvs.len()
-                + stage.promoted_table_srvs.len()
-                + usize::from(stage.promoted_bundle.is_some())
-                + stage.promoted_cbvs.len();
-            let stage_cache_eligible = promoted_cache_on
-                && promoted_read_only
-                && promoted_total_args > 0
-                && promoted_total_args <= PROMOTED_STAGE_MAX_ARGS
-                && (!has_promoted_views || list_ctx.is_some());
+            let has_promoted_views = stage.bind_shape.needs.views();
+            let cache_slots = stage.bind_shape.cache_slots();
             let stage_ptr = std::ptr::from_ref(stage) as usize;
             let mut promoted_srv_shifts = 0u32;
             let mut cached_promoted_slot: Option<(usize, usize)> = None;
@@ -5508,7 +5451,8 @@ impl State {
                 u8,
                 bool,
             )> = None;
-            if stage_cache_eligible
+            if promoted_cache_on && (!has_promoted_views || list_ctx.is_some())
+                && let Some(slots) = cache_slots
                 && let Some((refresh_key, indirect_epoch, stage_seq)) = hoisted_epochs
             {
                 let texture_writes = list.texture_writes();
@@ -5531,14 +5475,14 @@ impl State {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
                     promoted_srv_shifts = entry.promoted_srv_shifts;
                     let srv_table_len = usize::from(entry.srv_table_len);
-                    let args = entry.args;
+                    let args = &entry.args;
                     for arg in &args[..srv_table_len] {
                         // SAFETY: cached live GPU VA / descriptor table handle validated against current epochs.
                         unsafe { self.sent.set(list, compute, arg.param, arg.kind, arg.value) };
                     }
                     cached_promoted_slot = Some((set_idx, way_idx));
                 } else if let Some((tables, table_count)) =
-                    collect_promoted_table_slots(stage, roots, table_slots)
+                    collect_promoted_table_slots(slots, roots, table_slots)
                 {
                     pending_cache = Some((
                         epoch,
@@ -5875,7 +5819,7 @@ impl State {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
                     let start = usize::from(entry.srv_table_len);
                     let end = usize::from(entry.total_len);
-                    let args = entry.args;
+                    let args = &entry.args;
                     for arg in &args[start..end] {
                         // SAFETY: cached 256-byte aligned CBV VA validated against current epochs.
                         unsafe { self.sent.set(list, compute, arg.param, arg.kind, arg.value) };
@@ -6669,6 +6613,134 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on()
+            && self.ambient(list, p, role)
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// The stand-in for the indirect light after a dispatch of `p`
+    /// (`crate::ambient`): the image the program wrote and, for the
+    /// resolve and the miss program, the scene's depth it read, found in its
+    /// tables at the places Victory found them, else by format and size.
+    /// Whether it recorded anything.
+    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{DEPTH, LIGHT, LIGHT_FORMAT, MISS_DEPTH, MISS_LIGHT, RADIANCE, RADIANCE_FORMAT, Role};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let roots = self.roots_ref(true);
+        // Which surfaces the miss program's rays are of (its first root
+        // constant): only opaque ones and the alpha layer's.
+        if role == Role::Miss {
+            let layer = t
+                .used
+                .iter()
+                .find(|u| u.root == RootType::Constants)
+                .and_then(|u| match roots.get(usize::from(u.slot)) {
+                    Some(Root::Constants(c)) => c.first().copied(),
+                    _ => None,
+                });
+            if !matches!(layer, Some(crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)) {
+                return false;
+            }
+        }
+        let entry = |(slot, offset): (u8, u32)| -> Option<(ID3D12Resource, D3D12_RESOURCE_DESC)> {
+            let Some(&Root::Table(table)) = roots.get(usize::from(slot)) else {
+                return None;
+            };
+            // A view of a texture the title placed in its memory names the
+            // host texture placed_texture gives.
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            // A depth-stencil texture's view of its stencil plane (formats
+            // X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT, or a 2D view of
+            // plane 1) is no depth (Victory, capture haze2).
+            if let View::Shader(_, Some(d)) = &view
+                && (matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1))
+            {
+                return None;
+            }
+            let resource = match view {
+                View::Shader(r, _) | View::Unordered(r, ..) => r,
+                _ => return None,
+            };
+            let host = crate::resource::host_resource(resource as This)?.clone();
+            // SAFETY: a live resource.
+            let desc = unsafe { host.GetDesc() };
+            (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1).then_some((host, desc))
+        };
+        let find = |kind: ResourceType, at: (u8, u32), fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
+            let used = |u: &&UsedResource| u.kind == kind && u.root == RootType::Table;
+            let usual = t.used.iter().filter(used).any(|u| (u.slot, u.table_offset_dwords) == at);
+            usual
+                .then(|| entry(at))
+                .flatten()
+                .filter(|(_, d)| fits(d))
+                .or_else(|| {
+                    t.used.iter().filter(used).filter_map(|u| entry((u.slot, u.table_offset_dwords))).find(|(_, d)| fits(d))
+                })
+        };
+        let (at, format) = match role {
+            Role::Resolve => (LIGHT, LIGHT_FORMAT),
+            Role::Radiance => (RADIANCE, RADIANCE_FORMAT),
+            Role::Miss => (MISS_LIGHT, RADIANCE_FORMAT),
+        };
+        let Some((image, of)) = find(ResourceType::Uav, at, &|d| d.Format == format) else {
+            once!(?role, program = %p.name, "no stand-in for the indirect light: no image of its format in the program's tables");
+            return false;
+        };
+        let depth = match role {
+            Role::Radiance => None,
+            Role::Resolve => {
+                let fits = |d: &D3D12_RESOURCE_DESC| {
+                    crate::ambient::depth_read(d.Format).is_some() && (d.Width, d.Height) == (of.Width, of.Height)
+                };
+                let Some((depth, _)) = find(ResourceType::Srv, DEPTH, &fits) else {
+                    once!(?role, program = %p.name, "no stand-in for the indirect light: no depth of the light's size in the program's tables");
+                    return false;
+                };
+                Some(depth)
+            }
+            Role::Miss => {
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+                    DXGI_FORMAT_R32G8X24_TYPELESS,
+                };
+                // The picture's 32-bit depth: twice the rays' image each way.
+                let fits = |d: &D3D12_RESOURCE_DESC| {
+                    matches!(
+                        crate::ambient::depth_read(d.Format),
+                        Some(DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+                    ) && d.Width.abs_diff(of.Width * 2) <= 1
+                        && u64::from(d.Height).abs_diff(u64::from(of.Height) * 2) <= 1
+                };
+                // In cutscenes the program's own places hold no depth of the
+                // picture; it is still in the frame's table, at a place this
+                // program does not read (Victory, capture haze2: place 752 of
+                // table 0). The depth-stencil target's plane first.
+                let in_frame = || {
+                    let mut plain = None;
+                    for offset in (0..1600u32).step_by(8) {
+                        if let Some((r, d)) = entry((0, offset)).filter(|(_, d)| fits(d)) {
+                            if matches!(d.Format, DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+                                return Some((r, d));
+                            }
+                            plain.get_or_insert((r, d));
+                        }
+                    }
+                    plain
+                };
+                let Some((depth, _)) = find(ResourceType::Srv, MISS_DEPTH, &fits).or_else(in_frame) else {
+                    once!(?role, program = %p.name, "no stand-in for reflections: no depth of the picture's size");
+                    return false;
+                };
+                Some(depth)
+            }
+        };
+        crate::ambient::after(list, role, &image, depth.as_ref())
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -10932,6 +11004,13 @@ impl State {
             inc_dispatched();
         } else {
             inc_drawn();
+        }
+        if kind == DISPATCH
+            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on()
+            && self.ambient(list, p, role)
+        {
+            self.after_foreign(list);
         }
         true
     }

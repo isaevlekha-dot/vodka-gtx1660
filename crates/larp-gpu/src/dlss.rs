@@ -151,10 +151,24 @@ pub fn render_pools_ready(width: u32, height: u32) {
     }
 }
 
+pub(crate) fn want_native_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_NATIVE_COPY_1080").as_deref() == Ok("1"))
+}
+
+/// Allow an exact-size control with the FSR colour/reconstruction path intact.
+fn want_exact_fsr_size() -> bool {
+    static CONTROL: OnceLock<bool> = OnceLock::new();
+    want_native_copy() || *CONTROL.get_or_init(|| {
+        std::env::var("LARP_NATIVE_FSR_CONTROL_1080").as_deref() == Ok("1")
+    })
+}
+
 /// Series S needs the enlarged pools even when the output is a stock size.
 /// Limit native mode to the output presets through 1440p.
 fn native_allowed(console: Console, upscaler: u32, output: Option<(u32, u32)>) -> bool {
-    console == Console::SeriesX
+    (upscaler == FSR && output == Some((1920, 1080)) && want_exact_fsr_size())
+        || console == Console::SeriesX
         || (upscaler == DLSS
             && matches!(output, Some((1280, 720 | 800) | (1664, 936) | (1680, 1050) | (1920, 1080 | 1200) | (2560, 1440))))
 }
@@ -382,7 +396,9 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
             );
         }
     }
-    let render = scaled_size(width, height, scale, upscaler_of(selected));
+    let exact_fsr = want_exact_fsr_size() && upscaler_of(selected) == FSR
+        && scale == 1.0 && (width, height) == (1920, 1080);
+    let render = if exact_fsr { (width, height) } else { scaled_size(width, height, scale, upscaler_of(selected)) };
     // The size hook can be installed even if the mode hook failed.
     if width > 0 && render.0 > 0 && NOT_USED.get().is_none()
         && let Some(scale) = dlss_mip_scale(selected, Some(render.0 as f32 / width as f32))
@@ -1023,6 +1039,7 @@ pub(crate) fn dispatch_sizes() -> Option<[u32; 4]> {
 }
 
 /// The jitter passed since the last report: x and y, least and most.
+#[cfg(feature = "diagnostics")]
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
 /// most, and how many were not finite.
@@ -1761,6 +1778,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if upscale[0] > 0 && render[0] > 0 {
         crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
+    #[cfg(feature = "diagnostics")]
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
@@ -1821,9 +1839,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
             };
-            if crate::xess::dispatch(xess, list, state, &asked).is_err() {
+            let Ok(effective_reset) = crate::xess::dispatch(xess, list, state, &asked) else {
+                crate::dlssfg::missed_upscale(Some(title_list));
                 return;
-            }
+            };
             code = FFX_OK;
             crate::dlssfg::dispatched(
                 list,
@@ -1835,7 +1854,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale,
                     vectors_scale: scale,
                     jitter,
-                    reset,
+                    reset: effective_reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1845,6 +1864,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         });
         if !ran {
+            xess.missed();
+            crate::dlssfg::missed_upscale(None);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(

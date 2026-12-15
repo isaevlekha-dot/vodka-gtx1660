@@ -1485,7 +1485,7 @@ fn promote_pending(
     if by_size && pending.len() > 1 {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(r.remaining_work()));
     }
-    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    let mut promoted = SubmitStorage::<Arc<Recording>>::new();
     let mut ready = held(queue);
     if ready.queue.is_empty() {
         return (None, 0);
@@ -1516,7 +1516,7 @@ fn promote_pending(
 /// and inherit `ABOVE_NORMAL` priority on demand, promotes still-queued recordings
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+pub(crate) fn submitted(lists: &[This]) -> SubmitStorage<This> {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     let prioritize = early_priority();
@@ -1527,9 +1527,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut sleep_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut out = SubmitStorage::with_capacity(lists.len());
+    let mut slots = SubmitStorage::<Option<Arc<Recording>>>::with_capacity(lists.len());
+    let mut pending = SubmitStorage::<Arc<Recording>>::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -2758,10 +2758,12 @@ mod scheduler_tests {
         let mut translated = finished(back_ptr);
         let gap: This = (&raw mut *missing).cast_const().cast();
         let front: This = (&raw mut *translated).cast_const().cast();
-        assert_eq!(
-            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]),
-            [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
-        );
+        let inputs = [gap, direct_ptr, front, gap, std::ptr::null(), front];
+        let expected = [direct_ptr, back_ptr, std::ptr::null(), back_ptr];
+        assert_eq!(submitted(&inputs).as_slice(), expected.as_slice());
+        let wide = inputs.repeat((crate::list::batch::INLINE_LISTS / inputs.len()) + 1);
+        let wanted = expected.repeat(wide.len() / inputs.len());
+        assert_eq!(submitted(&wide).as_slice(), wanted.as_slice());
         assert!(submitted(&[gap]).is_empty());
     }
 
@@ -3592,7 +3594,7 @@ mod upload_tests {
                     barrier.wait();
                     for _ in 0..64 {
                         let lists = super::submitted(&[title as This, title as This]);
-                        assert_eq!(lists, [addr as This; 2]);
+                        assert_eq!(lists.as_slice(), &[addr as This; 2]);
                         assert_eq!(super::submitted_as(title as This), addr as This);
                         if worker < 2 {
                             tables_done(&lists);

@@ -493,16 +493,42 @@ pub(crate) fn note_target(resource: crate::object::This) {
 }
 
 #[cfg(feature = "diagnostics")]
+fn color_targets_only() -> bool {
+    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| std::env::var_os("VODKA_CAPTURE_PRE_FSR").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn pre_fsr_color_target(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.DepthOrArraySize == 1
+        && (256..=1920).contains(&d.Width)
+        && (144..=1080).contains(&d.Height)
+        && matches!(d.Format.0, 9..=10 | 23..=29 | 67 | 87 | 90..=91)
+}
+
 /// At the present of frame `frame`: saves the noted targets.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn dump_targets(frame: u64) {
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
+    let mut color_count = 0;
     for (i, (resource, copy)) in targets.iter().enumerate() {
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             continue;
+        }
+        if color_targets_only() {
+            // This is a bounded resource inventory, not a per-draw GPU capture.
+            if !pre_fsr_color_target(&d) {
+                continue;
+            }
+            if color_count == 32 {
+                tracing::info!(frame, "pre-FSR color target capture: reached 32 dump attempts");
+                break;
+            }
+            color_count += 1;
         }
         dump_one(host, copy, frame, i, *resource as crate::object::This, &d);
     }
@@ -988,6 +1014,7 @@ static CELL_READS: std::sync::Mutex<Option<Cells>> = std::sync::Mutex::new(None)
 /// should be is then named in `frame-<n>-cells.txt`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) -> Option<u64> {
+    if color_targets_only() { return None; }
     if !dumped(crate::queue::presented() + 1) {
         return None;
     }
